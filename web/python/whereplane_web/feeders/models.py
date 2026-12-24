@@ -27,6 +27,8 @@ class Feeder(models.Model):
     # Rough location from its own coverage, only to measure range. Never shown or sent to a browser.
     center_lat = models.FloatField(null=True, blank=True)
     center_lon = models.FloatField(null=True, blank=True)
+    center_err_km = models.FloatField(null=True, blank=True)
+    range_km = models.PositiveIntegerField(null=True, blank=True, help_text='Farthest, any altitude, last 7 days')
 
     class Meta:
         ordering = ['-online', '-aircraft_now']
@@ -89,6 +91,20 @@ class CoverageCell(models.Model):
     class Meta:
         constraints = [models.UniqueConstraint(fields=['feeder', 'band', 'lat_i', 'lon_i'], name='cell_unique')]
         indexes = [models.Index(fields=['feeder', 'last_seen'])]
+
+
+class RangeHits(models.Model):
+    """
+    What one feeder heard where in one stretch of time, to measure range within a window: 10 minutes, joined into
+    hours after 2 hours and into days after 8 days. Kept 31 days.
+    """
+    feeder = models.ForeignKey(Feeder, on_delete=models.CASCADE, related_name='range_hits')
+    start = models.DateTimeField(db_index=True)
+    minutes = models.PositiveIntegerField()
+    hits = models.BinaryField(help_text='readsb.pack_hits')
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['feeder', 'start', 'minutes'], name='rangehits_unique')]
 
 
 class ListEntry(models.Model):

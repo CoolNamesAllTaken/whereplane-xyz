@@ -4,9 +4,10 @@ The collector loop (management command `collect`). Reads the live readsb over HT
   every poll (10 s)  the accepted feeders from readsbee.json (WHEREPLANE_READSBEE_STATUS_FILE; without it,
                      /data/clients.json, which readsbee's globe no longer serves), /data/stats.json, and per
                      feeder /re-api/?all&filter_uuid=<uuid>: the aircraft it fed in the last ~2 s
-  every minute       feeders' live state, coverage cells (upsert), Status
+  every minute       feeders' live state, coverage cells (upsert), hits of these 10 minutes, Status
   every 5 minutes    FeederSample / NetworkSample rows, distinct aircraft per day
-  every hour         range centers, pruning (samples 35 d, cells 31 d, days 40 d)
+  every hour         range centers and farthest ranges (some feeders a minute), joining and pruning (samples 35 d,
+                     cells and hits 31 d, days 40 d)
 
 `fetch(path) -> dict` is passed in, so tests feed it canned JSON.
 """
@@ -15,20 +16,29 @@ from __future__ import annotations
 import logging
 import time
 from collections import defaultdict
-from datetime import timedelta
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
 
 import requests
 from django.conf import settings
 from django.db import connection, transaction
 from django.utils import timezone
 
-from . import lists, readsb
-from .models import CoverageCell, Feeder, FeederDay, FeederSample, NetworkSample, Status
+from . import lists, queries, readsb
+from .models import CoverageCell, Feeder, FeederDay, FeederSample, NetworkSample, RangeHits, Status
 
 log = logging.getLogger('whereplane.collector')
 
 MINUTE, SAMPLE, HOUR = 60, 300, 3600
+SLOT_MIN = 10          # RangeHits rows as written, then (minutes a row covers, how old its parts are joined)
+JOIN = ((60, timedelta(hours=2)), (1440, timedelta(days=8)))
 RECENT_S = 60          # "aircraft now": distinct aircraft fed in this many seconds
+
+
+def slot_of(t, minutes: int):
+    """Start of the stretch of `minutes` that t lies in."""
+    s = int(t.timestamp())
+    return datetime.fromtimestamp(s - s % (minutes * 60), tz=dt_timezone.utc)
 
 
 def http_fetcher(base_url: str, timeout: float = 5.0):
@@ -49,8 +59,12 @@ class Collector:
         self.clients: dict[str, readsb.ClientStats] = {}
         self.stats: dict = {}
         self.pending: dict[tuple, int] = defaultdict(int)       # (uuid, band, lat_i, lon_i) -> hits
+        self.jumps = readsb.JumpFilter()
+        self.slots: dict = {}                                  # start -> uuid -> hits (readsb.pack_hits)
+        self.resumed: set[tuple] = set()                       # (start, uuid) already joined with its stored row
         self.recent: dict[str, dict[str, float]] = defaultdict(dict)   # uuid -> hex -> last fed (s)
         self.day_hexes: dict[str, tuple] = {}                  # uuid -> (date, set of hex)
+        self.to_place: list[int] = []                          # feeders due a new range center
         self.next_minute = self.next_sample = self.next_hour = 0.0
         self.requests = 0
         self.poll_ms = 0.0
@@ -73,26 +87,30 @@ class Collector:
             except Exception as e:  # one feeder's call failing shouldn't lose the round
                 log.warning('re-api %s: %s', uuid, e)
                 continue
-            self.ingest(uuid, doc.get('aircraft') or [], now, today)
+            self.ingest(uuid, doc.get('aircraft') or [], now, today, doc.get('now'))
         self.poll_ms = (time.monotonic() - t0) * 1000
 
     def _get(self, path):
         self.requests += 1
         return self.fetch(path)
 
-    def ingest(self, uuid: str, aircraft: list[dict], now: float, today):
+    def ingest(self, uuid: str, aircraft: list[dict], now: float, today, read_at=None):
         recent = self.recent[uuid]
         day, hexes = self.day_hexes.get(uuid) or self._load_day(uuid, today)
         if day != today:
             day, hexes = today, set()
+        slot = self.slots.setdefault(slot_of(timezone.now(), SLOT_MIN), {}).setdefault(uuid, {})
         for ac in aircraft:
             hex_ = str(ac.get('hex') or '').lower()
             if hex_:
                 recent[hex_] = now
                 hexes.add(hex_)
             hit = readsb.coverage_hit(ac)
-            if hit:
+            if hit and self.jumps.ok(hex_, ac['lat'], ac['lon'], (read_at or now) - (ac.get('seen_pos') or 0)):
                 self.pending[(uuid, *hit)] += 1
+                got = slot.setdefault(hit, [0, 0])
+                got[0] += 1
+                got[1] = max(got[1], readsb.altitude_kft(ac))
         self.day_hexes[uuid] = (day, hexes)
 
     def _load_day(self, uuid, today):
@@ -129,6 +147,7 @@ class Collector:
             Feeder.objects.exclude(uuid__in=list(self.clients)).filter(online=True).update(
                 online=False, msgs_s=None, pos_s=None, kbps=None, aircraft_now=0, connections=0, connected_since=None)
             self.flush_cells(feeders, now)
+            self.flush_slots(feeders)
             st = Status.get()
             st.last_poll = now
             st.last_error = self.error[:300]
@@ -139,6 +158,43 @@ class Collector:
             st.msgs_s = self.stats.get('msgs_s', 0)
             st.pos_s = self.stats.get('pos_s', 0)
             st.save()
+        current = slot_of(now, SLOT_MIN)
+        self.slots = {start: v for start, v in self.slots.items() if start >= current}
+        self.resumed = {k for k in self.resumed if k[0] >= current}
+        self.jumps.prune(now_s)
+
+    def flush_slots(self, feeders):
+        """Writes the running 10 minutes over their row; after a restart the row's earlier hits are added first."""
+        rows = []
+        for start, by_uuid in self.slots.items():
+            by_uuid = {u: hits for u, hits in by_uuid.items() if hits and u in feeders}
+            fresh = {feeders[u].pk: u for u in by_uuid if (start, u) not in self.resumed}
+            for r in RangeHits.objects.filter(start=start, minutes=SLOT_MIN, feeder__in=list(fresh)):
+                readsb.add_hits(by_uuid[fresh[r.feeder_id]], r.hits)
+            self.resumed.update((start, u) for u in fresh.values())
+            rows += [RangeHits(feeder=feeders[u], start=start, minutes=SLOT_MIN, hits=readsb.pack_hits(hits))
+                     for u, hits in by_uuid.items()]
+        RangeHits.objects.bulk_create(rows, update_conflicts=True, update_fields=['hits'],
+                                      unique_fields=['feeder', 'start', 'minutes'])
+
+    def join_slots(self, now):
+        for minutes, age in JOIN:
+            due = RangeHits.objects.filter(minutes__lt=minutes, start__lt=slot_of(now - age, minutes))
+            for pk in list(due.values_list('feeder', flat=True).distinct()):
+                with transaction.atomic():
+                    parts: dict = {}
+                    for r in due.filter(feeder=pk):
+                        parts.setdefault(slot_of(r.start, minutes), []).append(r)
+                    for r in RangeHits.objects.filter(feeder=pk, minutes=minutes, start__in=list(parts)):
+                        parts[r.start].append(r)
+                    RangeHits.objects.filter(pk__in=[r.pk for rs in parts.values() for r in rs]).delete()
+                    joined = []
+                    for start, rs in parts.items():
+                        hits: dict = {}
+                        for r in rs:
+                            readsb.add_hits(hits, r.hits)
+                        joined.append(RangeHits(feeder_id=pk, start=start, minutes=minutes, hits=readsb.pack_hits(hits)))
+                    RangeHits.objects.bulk_create(joined)
 
     def flush_cells(self, feeders, now):
         if not self.pending:
@@ -176,13 +232,19 @@ class Collector:
         FeederSample.objects.filter(t__lt=now - timedelta(days=35)).delete()
         NetworkSample.objects.filter(t__lt=now - timedelta(days=35)).delete()
         FeederDay.objects.filter(day__lt=(now - timedelta(days=40)).date()).delete()
-        since = now - timedelta(days=7)
-        for f in Feeder.objects.all():
-            cells = list(f.cells.filter(last_seen__gte=since).values_list('band', 'lat_i', 'lon_i', 'hits'))
-            c = readsb.estimate_center(cells) if cells else None
+        RangeHits.objects.filter(start__lt=now - timedelta(days=31)).delete()
+        self.join_slots(now)
+        self.to_place = list(Feeder.objects.values_list('pk', flat=True))
+
+    def place_some(self, n=10):
+        """Range center and farthest range of the next n feeders: all at once would hold up the polls for seconds."""
+        pks, self.to_place = self.to_place[:n], self.to_place[n:]
+        for f in Feeder.objects.filter(pk__in=pks):
+            c = readsb.estimate_center(f.cells.values_list('band', 'lat_i', 'lon_i'))
             if c:
-                f.center_lat, f.center_lon = round(c[0], 3), round(c[1], 3)
-                f.save(update_fields=['center_lat', 'center_lon'])
+                f.center_lat, f.center_lon, f.center_err_km = round(c[0], 3), round(c[1], 3), round(c[2], 1)
+            f.range_km = queries.farthest_km(f)
+            f.save(update_fields=['center_lat', 'center_lon', 'center_err_km', 'range_km'])
 
     # ─── Loop ──────────────────────────────────────────────────────────────
     def step(self):
@@ -205,6 +267,7 @@ class Collector:
                 st.save(update_fields=['last_error'])
             else:
                 self.flush_minute()
+                self.place_some()
         if now >= self.next_sample and self.clients:
             self.next_sample = now + SAMPLE
             self.flush_samples()

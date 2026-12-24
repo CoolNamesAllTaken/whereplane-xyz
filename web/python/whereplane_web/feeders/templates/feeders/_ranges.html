@@ -1,0 +1,19 @@
+{% comment %}The feeder page's Range table for one window; the page's window buttons fetch it again (views.api_feeder_ranges).{% endcomment %}
+      <div class="sec-head"><h2 class="sec sec-small">Range</h2><span class="muted" title="From the feeder's estimated location">{{ range_window }}{% if range_covers %} · only {{ range_covers }} of data{% endif %}</span></div>
+      <div class="table-box">
+        <table class="list ranges">
+          <thead><tr><th>altitude</th><th></th><th class="num" title="Median distance">typical</th><th class="num" title="98th percentile distance">farthest</th></tr></thead>
+          <tbody>
+          {% for r in ranges %}
+            <tr>
+              <td title="{{ r.tip }}"><span class="sw band-sw" data-mid="{{ r.mid_ft }}" data-band="{{ r.i }}"></span> {{ r.label }} ft</td>
+              <td class="bars">{% if r.range %}<div class="rbar" data-band="{{ r.i }}"><span class="max" style="width:{% widthratio r.range.max_km|default_if_none:0 range_top 100 %}%"></span><span class="typ" style="width:{% widthratio r.range.typical_km|default_if_none:0 range_top 100 %}%"></span></div>{% endif %}</td>
+              <td class="num">{% if not r.range %}–{% elif r.range.typical_km is None %}?{% else %}{{ r.range.typical_km }} km{% endif %}</td>
+              <td class="num">{% if not r.range %}–{% elif r.range.max_km is None %}?{% else %}{{ r.range.max_km }} km{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+{% if range_unsure %}      <p class="muted">? too near for the estimated location</p>
+{% endif %}

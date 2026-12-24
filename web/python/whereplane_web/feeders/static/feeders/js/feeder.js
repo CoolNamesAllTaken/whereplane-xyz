@@ -9,9 +9,21 @@ const fmt = (v, d = 0) => (v == null ? '–' : Number(v).toLocaleString('en-US',
 let windowKey = box.dataset.window;
 let plots = [];
 
-// Range bars and swatches: the band colors from site.css.
-document.querySelectorAll('.band-sw[data-band]').forEach(el => { el.style.background = `var(--band-${el.dataset.band})`; });
-document.querySelectorAll('.rbar[data-band]').forEach(el => el.querySelectorAll('span').forEach(s => { s.style.background = `var(--band-${el.dataset.band})`; }));
+// Range table: the band colors from site.css, and the window picked beside it on the coverage map.
+const ranges = document.getElementById('ranges');
+function colorRanges() {
+    ranges.querySelectorAll('.band-sw[data-band]').forEach(el => { el.style.background = `var(--band-${el.dataset.band})`; });
+    ranges.querySelectorAll('.rbar[data-band]').forEach(el => el.querySelectorAll('span').forEach(s => { s.style.background = `var(--band-${el.dataset.band})`; }));
+}
+colorRanges();
+let rangeAsk = 0;
+document.querySelectorAll('.map-bar [data-window]').forEach(a => a.addEventListener('click', async () => {
+    const ask = ++rangeAsk;
+    const r = await fetch(`${ranges.dataset.api}?w=${a.dataset.window}`);
+    if (!r.ok || ask !== rangeAsk) { return; }       // a later click won
+    ranges.innerHTML = await r.text();
+    colorRanges();
+}));
 
 document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(b.dataset.copy); const was = b.innerHTML; b.textContent = '✓'; setTimeout(() => { b.innerHTML = was; }, 1200); } catch (e) { /* no clipboard */ }

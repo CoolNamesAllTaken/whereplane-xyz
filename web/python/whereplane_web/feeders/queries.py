@@ -9,7 +9,7 @@ from django.db.models import Count, ExpressionWrapper, F, IntegerField, Q, Sum
 from django.utils import timezone
 
 from . import lists, readsb
-from .models import CoverageCell, Feeder, FeederDay, FeederSample, NetworkSample, Status
+from .models import CoverageCell, Feeder, FeederDay, FeederSample, NetworkSample, RangeHits, Status
 
 WINDOWS = {'1h': timedelta(hours=1), '24h': timedelta(hours=24), '7d': timedelta(days=7), '30d': timedelta(days=30)}
 DEFAULT_WINDOW = '24h'
@@ -114,25 +114,40 @@ def cell_feeders(lat_i: int, lon_i: int, res: int, window: str) -> list[dict]:
     return out
 
 
-def feeder_ranges(f: Feeder, window='7d') -> list[dict | None]:
-    if f.center_lat is None:
-        return [None] * readsb.NUM_BANDS
-    cells = f.cells.filter(last_seen__gte=timezone.now() - WINDOWS[window]).values_list('band', 'lat_i', 'lon_i', 'hits')
-    return readsb.band_ranges(list(cells), (f.center_lat, f.center_lon))
+# How much of a window may be missing before the page says so. Up to one stretch of hits (RangeHits) always is: only
+# those that start inside the window count.
+EDGE = {'1h': timedelta(minutes=20), '24h': timedelta(hours=2), '7d': timedelta(days=1), '30d': timedelta(days=2)}
 
 
-def feeder_max_range(f: Feeder) -> int | None:
-    vals = [r['max_km'] for r in feeder_ranges(f) if r]
-    return max(vals) if vals else None
+def feeder_ranges(f: Feeder, window: str) -> dict:
+    """
+    Range per band from the hits within `window`: {'bands': readsb.band_ranges, 'covers': timedelta the hits go
+    back if clearly less than the window, else None}. Cached a minute, long windows ten.
+    """
+    key = f'ranges:{f.pk}:{window}'
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    now = timezone.now()
+    hits, first = {}, None
+    for start, packed in RangeHits.objects.filter(feeder=f, start__gte=now - WINDOWS[window]).values_list('start', 'hits'):
+        readsb.add_hits(hits, packed)
+        first = min(first or start, start)
+    center = None if f.center_err_km is None else (f.center_lat, f.center_lon, f.center_err_km)
+    out = {'bands': readsb.band_ranges(((*cell, *v) for cell, v in hits.items()), center),
+           'covers': now - first if first and now - first < WINDOWS[window] - EDGE[window] else None}
+    cache.set(key, out, 60 if WINDOWS[window] <= WINDOWS['24h'] else 600)
+    return out
 
 
-def max_ranges() -> dict[int, int]:
-    """Farthest range (km, 7 d) per public feeder, cached 10 minutes: the list page shows it."""
-    hit = cache.get('maxranges')
-    if hit is None:
-        hit = {f.pk: feeder_max_range(f) for f in public_feeders()}
-        cache.set('maxranges', hit, 600)
-    return hit
+def farthest_km(f: Feeder) -> int | None:
+    """Farthest range at any altitude, 7 d; the collector keeps it in Feeder.range_km."""
+    return max((r['max_km'] for r in feeder_ranges(f, '7d')['bands'] if r and r['max_km']), default=None)
+
+
+def max_ranges() -> dict[int, int | None]:
+    """Farthest range (km, 7 d) per public feeder."""
+    return dict(public_feeders().values_list('pk', 'range_km'))
 
 
 def ref_range_m(feeder: Feeder | None = None) -> int | None:
@@ -143,7 +158,7 @@ def ref_range_m(feeder: Feeder | None = None) -> int | None:
     None if unknown.
     """
     if feeder is not None:
-        km = max_ranges().get(feeder.pk) or feeder_max_range(feeder)
+        km = feeder.range_km
     else:
         kms = sorted(v for v in max_ranges().values() if v)
         km = kms[int(0.9 * (len(kms) - 1))] if kms else None

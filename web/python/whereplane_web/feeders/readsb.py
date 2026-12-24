@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import re
+import struct
 from dataclasses import dataclass, field
 
 # ─── Altitude bands ────────────────────────────────────────────────────────────
@@ -82,6 +83,15 @@ def cell_center(lat_i: int, lon_i: int, res: int = 1) -> tuple[float, float]:
 # nothing about hearing the aircraft's own position; MLAT and Mode S positions aren't heard either.
 DIRECT_TYPES = frozenset({'adsb_icao', 'adsb_icao_nt', 'adsb_other'})
 MAX_SEEN_POS_S = 5.0
+# With failing GPS the difference between geometric and barometric altitude sits at the end of its field (3,150 ft);
+# real ones stay well under this.
+BAD_GEOM_BARO_FT = 3000
+
+
+def bad_gps(aircraft: dict) -> bool:
+    baro, geom = aircraft.get('alt_baro'), aircraft.get('alt_geom')
+    return (isinstance(baro, (int, float)) and isinstance(geom, (int, float))
+            and abs(geom - baro) >= BAD_GEOM_BARO_FT)
 
 
 def coverage_hit(aircraft: dict) -> tuple[int, int, int] | None:
@@ -91,12 +101,68 @@ def coverage_hit(aircraft: dict) -> tuple[int, int, int] | None:
     lat, lon = aircraft.get('lat'), aircraft.get('lon')
     if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
         return None
-    if (aircraft.get('seen_pos') or 0) > MAX_SEEN_POS_S:
+    if (aircraft.get('seen_pos') or 0) > MAX_SEEN_POS_S or bad_gps(aircraft):
         return None
     band = band_of(aircraft)
     if band is None:
         return None
     return (band, *cell_of(lat, lon))
+
+
+def altitude_kft(aircraft: dict) -> int:
+    """Altitude rounded up to 1,000 ft, as a hit keeps it; 0 is unknown or on the ground."""
+    for key in ('alt_baro', 'alt_geom'):
+        if isinstance(aircraft.get(key), (int, float)):
+            return min(max(math.ceil(aircraft[key] / 1000), 1), 255)
+    return 0
+
+
+class JumpFilter:
+    """
+    Aircraft whose position jumps farther than anything flies. Which side of the jump is wrong can't be told, so
+    the aircraft is left out until it has moved normally for a while.
+    """
+    MAX_KM_S = 0.6           # about twice an airliner's ground speed
+    SLACK_KM = 3.0
+    HOLD_S = 600             # also how long a position is remembered
+
+    def __init__(self):
+        self.last: dict[str, tuple[float, float, float, float]] = {}     # hex -> (time, lat, lon, left out until)
+
+    def ok(self, hex_: str, lat: float, lon: float, t: float) -> bool:
+        prev = self.last.get(hex_)
+        until = 0.0
+        if prev and abs(t - prev[0]) <= self.HOLD_S:
+            until = prev[3]
+            if distance_km(prev[1], prev[2], lat, lon) > self.SLACK_KM + self.MAX_KM_S * abs(t - prev[0]):
+                until = t + self.HOLD_S
+            elif t <= prev[0]:               # the same position again, through another feeder
+                return t >= until
+        self.last[hex_] = (t, lat, lon, until)
+        return t >= until
+
+    def prune(self, now: float):
+        self.last = {h: v for h, v in self.last.items() if now - v[0] <= self.HOLD_S}
+
+
+# ─── Hits of one stretch of time ──────────────────────────────────────────────
+# {(band, lat_i, lon_i): [hits, highest altitude in 1,000 ft]}, packed as 10 bytes a cell.
+_HIT = struct.Struct('<BBHHI')
+
+
+def pack_hits(hits: dict[tuple, list[int]]) -> bytes:
+    return b''.join(_HIT.pack(band, kft, la, lo, n) for (band, la, lo), (n, kft) in hits.items())
+
+
+def add_hits(into: dict[tuple, list[int]], packed: bytes) -> dict[tuple, list[int]]:
+    for band, kft, la, lo, n in _HIT.iter_unpack(bytes(packed)):
+        got = into.get((band, la, lo))
+        if got is None:
+            into[(band, la, lo)] = [n, kft]
+        else:
+            got[0] += n
+            got[1] = max(got[1], kft)
+    return into
 
 
 # ─── Feeder IDs ────────────────────────────────────────────────────────────────
@@ -207,40 +273,83 @@ def distance_km(lat1, lon1, lat2, lon2) -> float:
     return 2 * EARTH_KM * math.asin(min(1.0, math.sqrt(a)))
 
 
-def estimate_center(cells) -> tuple[float, float] | None:
-    """
-    Where a feeder roughly is, from its coverage cells [(band, lat_i, lon_i, hits)]: the hit-weighted
-    mean of its low cells (ground to 3k ft, which it only hears nearby), else of all cells.
-    Used only to measure range; never shown.
-    """
-    def mean(rows):
-        w = sum(h for *_, h in rows)
-        if not w:
-            return None
-        lat = sum(cell_center(la, lo)[0] * h for _, la, lo, h in rows) / w
-        # Longitudes as unit vectors, so a feeder near the antimeridian isn't put on the other side.
-        x = sum(math.cos(math.radians(cell_center(la, lo)[1])) * h for _, la, lo, h in rows)
-        y = sum(math.sin(math.radians(cell_center(la, lo)[1])) * h for _, la, lo, h in rows)
-        return lat, math.degrees(math.atan2(y, x))
+# Radio line of sight: 4.124 km x (sqrt(aircraft height in m) + sqrt(antenna height in m)), earth's curve as radio
+# bends around it. The antenna's part (100 m here) is a guess on the high side.
+HORIZON_KM = 4.124
+ANTENNA_HORIZON_KM = 41.0
+CEILING_FT = 51000
 
-    low = [c for c in cells if c[0] <= 2]
-    if sum(c[3] for c in low) >= 20:
-        return mean(low)
-    return mean(list(cells))
+
+def line_of_sight_km(band: int, kft: int = 0) -> float:
+    """Farthest an aircraft in this band (at this altitude, if known) can be heard."""
+    ft = kft * 1000 if kft else BANDS[max(band, 1)][3] or CEILING_FT
+    return HORIZON_KM * math.sqrt(ft * 0.3048) + ANTENNA_HORIZON_KM
+
+
+CENTER_GROUPS = ((0, 1, 2), (3,), (4,), (5,), (6,))      # bands that place a feeder together
+CENTER_MIN_CELLS = 10
+CENTER_SPREAD = 0.3              # a group's middle is off by about this share of its radius
+
+
+def estimate_center(cells) -> tuple[float, float, float] | None:
+    """
+    (lat, lon, likely error in km) of a feeder, from the cells it heard [(band, lat_i, lon_i)]. Each group of
+    bands reaches about equally far all around, so the middle of its cells is one estimate, better the smaller the
+    group reaches. Cells count once however much was heard there: traffic crowds around airports, not receivers.
+    The error grows when the groups disagree. Used only to measure range; never shown.
+    """
+    rows = [(band, *cell_center(la, lo)) for band, la, lo in cells]
+    kept, out = rows, None
+    for _ in range(4):
+        middles = []                                       # (lat, lon, error km)
+        for group in CENTER_GROUPS:
+            pts = [(lat, lon) for band, lat, lon in kept if band in group]
+            if len(pts) < CENTER_MIN_CELLS:
+                continue
+            lat, lon = _mean([(*p, 1.0) for p in pts])
+            radius = math.sqrt(sum(distance_km(lat, lon, *p) ** 2 for p in pts) / len(pts)) + 5
+            middles.append((lat, lon, radius * math.sqrt(CENTER_SPREAD ** 2 + 1 / len(pts))))
+        if not middles:
+            return None
+        lat, lon = _mean([(la, lo, 1 / e ** 2) for la, lo, e in middles])
+        err = 1 / math.sqrt(sum(1 / e ** 2 for *_, e in middles))
+        if len(middles) > 1:
+            off = sum((distance_km(lat, lon, la, lo) / e) ** 2 for la, lo, e in middles) / (len(middles) - 1)
+        else:
+            off = 4.0                                      # nothing to compare with
+        err *= math.sqrt(max(off, 1.0))
+        out = (lat, lon, err)
+        # Cells out of sight from there are bad positions: again without them.
+        near = [r for r in rows if distance_km(lat, lon, r[1], r[2]) <= line_of_sight_km(r[0]) + err]
+        if len(near) == len(kept):
+            break
+        kept = near
+    return out
+
+
+def _mean(points) -> tuple[float, float]:
+    """Weighted middle of [(lat, lon, weight)]; longitudes as unit vectors, for the antimeridian."""
+    w = sum(p[2] for p in points)
+    x = sum(math.cos(math.radians(lon)) * k for _, lon, k in points)
+    y = sum(math.sin(math.radians(lon)) * k for _, lon, k in points)
+    return sum(lat * k for lat, _, k in points) / w, math.degrees(math.atan2(y, x))
 
 
 def band_ranges(cells, center) -> list[dict | None]:
     """
-    Per band: farthest and typical distance (km) of the cells a feeder hears from `center`.
-    Farthest is the 98th percentile by hits, so one bad position doesn't set it; typical is the median.
+    Per band: farthest and typical distance (km) from center (lat, lon, error km) of what a feeder heard
+    [(band, lat_i, lon_i, hits, kft)]. Farthest is the 98th percentile by hits; typical is the median. Positions
+    out of line of sight are left out, and so is (None) a distance less than twice the center's error.
     """
     out: list[dict | None] = [None] * NUM_BANDS
     if not center:
         return out
+    lat0, lon0, err = center
     by_band: dict[int, list[tuple[float, int]]] = {}
-    for band, la, lo, hits in cells:
-        lat, lon = cell_center(la, lo)
-        by_band.setdefault(band, []).append((distance_km(center[0], center[1], lat, lon), hits))
+    for band, la, lo, hits, kft in cells:
+        d = distance_km(lat0, lon0, *cell_center(la, lo))
+        if d <= line_of_sight_km(band, kft) + err:
+            by_band.setdefault(band, []).append((d, hits))
     for band, rows in by_band.items():
         rows.sort()
         total = sum(h for _, h in rows)
@@ -250,7 +359,7 @@ def band_ranges(cells, center) -> list[dict | None]:
             for d, h in rows:
                 acc += h
                 if acc >= p * total:
-                    return d
-            return rows[-1][0]
-        out[band] = {'max_km': round(pct(0.98)), 'typical_km': round(pct(0.5)), 'cells': len(rows)}
+                    break
+            return round(d) if d >= 2 * err else None
+        out[band] = {'max_km': pct(0.98), 'typical_km': pct(0.5), 'cells': len(rows)}
     return out

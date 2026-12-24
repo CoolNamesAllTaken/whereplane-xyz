@@ -35,23 +35,8 @@
   </section>
 
   <section class="block two">
-    <div>
-      <div class="sec-head"><h2 class="sec sec-small">Range</h2><span class="muted" title="From the middle of its low-altitude coverage, last 7 days">last 7 days</span></div>
-      <div class="table-box">
-        <table class="list ranges">
-          <thead><tr><th>altitude</th><th></th><th class="num" title="Median distance">typical</th><th class="num" title="98th percentile distance">farthest</th></tr></thead>
-          <tbody>
-          {% for r in ranges %}
-            <tr>
-              <td title="{{ r.tip }}"><span class="sw band-sw" data-mid="{{ r.mid_ft }}" data-band="{{ r.i }}"></span> {{ r.label }} ft</td>
-              <td class="bars">{% if r.range %}<div class="rbar" data-band="{{ r.i }}"><span class="max" style="width:{% widthratio r.range.max_km range_top 100 %}%"></span><span class="typ" style="width:{% widthratio r.range.typical_km range_top 100 %}%"></span></div>{% endif %}</td>
-              <td class="num">{% if r.range %}{{ r.range.typical_km }} km{% else %}–{% endif %}</td>
-              <td class="num">{% if r.range %}{{ r.range.max_km }} km{% else %}–{% endif %}</td>
-            </tr>
-          {% endfor %}
-          </tbody>
-        </table>
-      </div>
+    <div id="ranges" data-api="{% url 'api_feeder_ranges' f.uuid %}">
+{% include "feeders/_ranges.html" %}
     </div>
     <div>
       <div class="sec-head"><h2 class="sec sec-small">Coverage</h2></div>
