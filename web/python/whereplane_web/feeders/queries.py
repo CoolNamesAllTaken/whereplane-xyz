@@ -121,21 +121,22 @@ EDGE = {'1h': timedelta(minutes=20), '24h': timedelta(hours=2), '7d': timedelta(
 
 def feeder_ranges(f: Feeder, window: str) -> dict:
     """
-    Range per band from the hits within `window`: {'bands': readsb.band_ranges, 'covers': timedelta the hits go
-    back if clearly less than the window, else None}. Cached a minute, long windows ten.
+    Range per band from the hits within `window`: {'bands': readsb.band_ranges, 'covers': timedelta with hits if
+    clearly less than the window (the feeder was off, or is new), else None}. Cached a minute, long windows ten.
     """
     key = f'ranges:{f.pk}:{window}'
     hit = cache.get(key)
     if hit is not None:
         return hit
     now = timezone.now()
-    hits, first = {}, None
-    for start, packed in RangeHits.objects.filter(feeder=f, start__gte=now - WINDOWS[window]).values_list('start', 'hits'):
+    hits, covers = {}, timedelta(0)
+    for start, minutes, packed in RangeHits.objects.filter(
+            feeder=f, start__gte=now - WINDOWS[window]).values_list('start', 'minutes', 'hits'):
         readsb.add_hits(hits, packed)
-        first = min(first or start, start)
+        covers += min(timedelta(minutes=minutes), now - start)
     center = None if f.center_err_km is None else (f.center_lat, f.center_lon, f.center_err_km)
     out = {'bands': readsb.band_ranges(((*cell, *v) for cell, v in hits.items()), center),
-           'covers': now - first if first and now - first < WINDOWS[window] - EDGE[window] else None}
+           'covers': covers if hits and covers < WINDOWS[window] - EDGE[window] else None}
     cache.set(key, out, 60 if WINDOWS[window] <= WINDOWS['24h'] else 600)
     return out
 

@@ -135,10 +135,10 @@ def test_ranges_follow_the_window(client, bee):
 
 @pytest.mark.django_db
 def test_says_how_much_of_the_window_it_covers(client, bee):
-    heard(bee, disc(6, 200), timedelta(days=15, hours=1), 1440)
-    heard(bee, disc(6, 200), timedelta(hours=23))
+    for days in (29, *range(1, 15)):                       # on for a day a month ago, then off until two weeks ago
+        heard(bee, disc(6, 200), timedelta(days=days), 1440)
     assert 'last 30 days · only 15 d of data' in client.get(f'/feeder/{BEE}/?w=30d').content.decode()
-    assert 'of data' not in client.get(f'/feeder/{BEE}/?w=24h').content.decode()
+    assert 'of data' not in client.get(f'/feeder/{BEE}/?w=7d').content.decode()
 
 
 @pytest.mark.django_db
