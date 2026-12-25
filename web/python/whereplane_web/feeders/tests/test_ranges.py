@@ -205,6 +205,30 @@ def test_hits_are_counted_in_ten_minutes_across_a_restart(monkeypatch):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize('minutes_off', [5, 25, 300, 60 * 24 * 10])
+def test_hits_before_an_outage_count_once(monkeypatch, minutes_off):
+    """The last hits before readsb goes away are written, and not again after their row was joined."""
+    clock, new, fly = collect(monkeypatch)
+    c = new()
+    fly([ac(34.0, -118.0)], c)
+    c.next_minute = math.inf                             # heard, but the next write is still to come
+    clock[0] += timedelta(seconds=10)
+    c.step()
+    working = c.fetch
+
+    def down(path):
+        raise ConnectionError('readsb down')
+    c.fetch = down
+    for _ in range(10):
+        fly([], c, minutes_off * 6)
+    c.fetch = working
+    for _ in range(3):
+        fly([ac(34.0, -118.0)], c, 3600)                 # hourly work in between
+    cell = (6, *readsb.cell_of(34.0, -118.0))
+    assert stored()[cell][0] == CoverageCell.objects.get().hits == 5
+
+
+@pytest.mark.django_db
 def test_joined_into_hours_and_days_without_losing_hits(monkeypatch):
     clock, new, fly = collect(monkeypatch)
     c = new()
@@ -254,11 +278,27 @@ def test_list_shows_the_farthest_range_the_collector_kept(client, bee):
     assert queries.ref_range_m(bee) == bee.range_km * 1000
 
 
+@pytest.mark.django_db
+def test_page_opened_before_the_feeder_is_placed_does_not_empty_the_list(client):
+    f = Feeder.objects.create(uuid=BEE)
+    place(f, everywhere())
+    heard(f, everywhere(), timedelta(days=2))
+    assert ' km</td>' not in client.get(f'/feeder/{BEE}/?w=7d').content.decode()
+    c = Collector(None)
+    c.to_place = [f.pk]
+    c.place_some()
+    f.refresh_from_db()
+    assert f.range_km and f'{f.range_km} km' in client.get('/feeders/').content.decode()
+    assert f'{f.range_km} km' in client.get(f'/feeder/{BEE}/?w=7d').content.decode()
+
+
 # ─── Positions that don't count ──────────────────────────────────────────────
 def test_failing_gps_does_not_count():
     assert readsb.coverage_hit(ac(34.0, -118.0, geom=35000 + 3150)) is None
     assert readsb.coverage_hit(ac(34.0, -118.0, geom=35000 - 3150)) is None
     assert readsb.coverage_hit(ac(34.0, -118.0, geom=35000 + 2400)) is not None        # hot day
+    assert readsb.coverage_hit(ac(34.0, -118.0, geom=35000 - 3075)) is not None        # very cold day
+    assert readsb.coverage_hit(ac(34.0, -118.0, geom=35000 - 3100)) is None
     assert readsb.coverage_hit(ac(34.0, -118.0)) is not None
 
 

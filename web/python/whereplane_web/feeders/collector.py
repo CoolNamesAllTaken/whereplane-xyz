@@ -147,7 +147,7 @@ class Collector:
             Feeder.objects.exclude(uuid__in=list(self.clients)).filter(online=True).update(
                 online=False, msgs_s=None, pos_s=None, kbps=None, aircraft_now=0, connections=0, connected_since=None)
             self.flush_cells(feeders, now)
-            self.flush_slots(feeders)
+            self.flush_slots(feeders, now)
             st = Status.get()
             st.last_poll = now
             st.last_error = self.error[:300]
@@ -158,13 +158,13 @@ class Collector:
             st.msgs_s = self.stats.get('msgs_s', 0)
             st.pos_s = self.stats.get('pos_s', 0)
             st.save()
-        current = slot_of(now, SLOT_MIN)
-        self.slots = {start: v for start, v in self.slots.items() if start >= current}
-        self.resumed = {k for k in self.resumed if k[0] >= current}
         self.jumps.prune(now_s)
 
-    def flush_slots(self, feeders):
-        """Writes the running 10 minutes over their row; after a restart the row's earlier hits are added first."""
+    def flush_slots(self, feeders, now):
+        """
+        Writes the running 10 minutes over their row; after a restart the row's earlier hits are added first. Those
+        that are over are then forgotten: written again after join_slots took their row, they would count twice.
+        """
         rows = []
         for start, by_uuid in self.slots.items():
             by_uuid = {u: hits for u, hits in by_uuid.items() if hits and u in feeders}
@@ -176,6 +176,9 @@ class Collector:
                      for u, hits in by_uuid.items()]
         RangeHits.objects.bulk_create(rows, update_conflicts=True, update_fields=['hits'],
                                       unique_fields=['feeder', 'start', 'minutes'])
+        current = slot_of(now, SLOT_MIN)
+        self.slots = {start: v for start, v in self.slots.items() if start >= current}
+        self.resumed = {k for k in self.resumed if k[0] >= current}
 
     def join_slots(self, now):
         for minutes, age in JOIN:
@@ -265,6 +268,7 @@ class Collector:
                 st = Status.get()
                 st.last_error = self.error[:300]
                 st.save(update_fields=['last_error'])
+                self.flush_slots({f.uuid: f for f in Feeder.objects.all()}, timezone.now())
             else:
                 self.flush_minute()
                 self.place_some()

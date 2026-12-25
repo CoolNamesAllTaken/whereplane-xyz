@@ -84,8 +84,8 @@ def cell_center(lat_i: int, lon_i: int, res: int = 1) -> tuple[float, float]:
 DIRECT_TYPES = frozenset({'adsb_icao', 'adsb_icao_nt', 'adsb_other'})
 MAX_SEEN_POS_S = 5.0
 # With failing GPS the difference between geometric and barometric altitude sits at the end of its field (3,150 ft);
-# real ones stay well under this.
-BAD_GEOM_BARO_FT = 3000
+# real ones stay under this, also in arctic cold.
+BAD_GEOM_BARO_FT = 3100
 
 
 def bad_gps(aircraft: dict) -> bool:

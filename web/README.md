@@ -40,7 +40,7 @@ So the collector (`feeders/collector.py`, `python manage.py collect`), every 10 
    a direct ADS-B position (`adsb_icao`, `adsb_icao_nt`, `adsb_other`; not TIS-B/ADS-R, which
    ground stations rebroadcast, nor MLAT) less than 5 s old adds a hit to its 0.1° cell in its
    altitude band (ground, <1k, 1–3k, 3–10k, 10–20k, 20–30k, 30k+ ft, barometric). Left out: aircraft with failing GPS
-   (geometric altitude 3,000 ft or more off the barometric one), and for 10 minutes one whose position jumped.
+   (geometric altitude 3,100 ft or more off the barometric one), and for 10 minutes one whose position jumped.
 
 Every minute: feeders' live state and coverage cells (upsert: last seen, hits). Every 5 min:
 samples for the charts and distinct aircraft per day. Hourly: pruning (cells 31 d, samples 35 d)

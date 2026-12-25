@@ -119,13 +119,14 @@ def cell_feeders(lat_i: int, lon_i: int, res: int, window: str) -> list[dict]:
 EDGE = {'1h': timedelta(minutes=20), '24h': timedelta(hours=2), '7d': timedelta(days=1), '30d': timedelta(days=2)}
 
 
-def feeder_ranges(f: Feeder, window: str) -> dict:
+def feeder_ranges(f: Feeder, window: str, fresh=False) -> dict:
     """
     Range per band from the hits within `window`: {'bands': readsb.band_ranges, 'covers': timedelta with hits if
-    clearly less than the window (the feeder was off, or is new), else None}. Cached a minute, long windows ten.
+    clearly less than the window (the feeder was off, or is new), else None}. Cached a minute, long windows ten;
+    `fresh` counts again and renews the cache.
     """
     key = f'ranges:{f.pk}:{window}'
-    hit = cache.get(key)
+    hit = None if fresh else cache.get(key)
     if hit is not None:
         return hit
     now = timezone.now()
@@ -143,7 +144,7 @@ def feeder_ranges(f: Feeder, window: str) -> dict:
 
 def farthest_km(f: Feeder) -> int | None:
     """Farthest range at any altitude, 7 d; the collector keeps it in Feeder.range_km."""
-    return max((r['max_km'] for r in feeder_ranges(f, '7d')['bands'] if r and r['max_km']), default=None)
+    return max((r['max_km'] for r in feeder_ranges(f, '7d', fresh=True)['bands'] if r and r['max_km']), default=None)
 
 
 def max_ranges() -> dict[int, int | None]:
