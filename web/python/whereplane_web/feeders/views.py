@@ -22,14 +22,14 @@ def _bands():
             for i, (b, t, m) in enumerate(zip(readsb.BANDS, readsb.BAND_TIPS, readsb.BAND_MID_FT))]
 
 
-def duration(td) -> str:
-    """'3 d 4 h', '5 h 12 m', '7 m'."""
+def duration(td, short=False) -> str:
+    """'3 d 4 h', '5 h 12 m', '7 m'; short: only the first part."""
     s = max(int(td.total_seconds()), 0)
     d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
     if d:
-        return f'{d} d {h} h'
+        return f'{d} d' if short else f'{d} d {h} h'
     if h:
-        return f'{h} h {m} m'
+        return f'{h} h' if short else f'{h} h {m} m'
     return f'{m} m'
 
 
@@ -60,17 +60,27 @@ def _public_feeder(uuid):
     return f
 
 
+WINDOW_LABELS = {'1h': 'last hour', '24h': 'last 24 hours', '7d': 'last 7 days', '30d': 'last 30 days'}
+
+
+def _ranges(f, window):
+    """The Range table (_ranges.html) for one window."""
+    got = queries.feeder_ranges(f, window)
+    bands = got['bands']
+    return {'ranges': [{**b, 'range': r} for b, r in zip(_bands(), bands)],
+            'range_top': max((r['max_km'] or 0 for r in bands if r), default=0) or 1,
+            'range_window': WINDOW_LABELS[window], 'range_covers': got['covers'] and duration(got['covers'], short=True),
+            'range_unsure': any(r and None in (r['max_km'], r['typical_km']) for r in bands)}
+
+
 def feeder_page(request, uuid):
     if (uuid or '').lower() in settings.WHEREPLANE_UNSET_IDS:
         # Several bees share this ID, so no stats: ask the owner to get in touch.
         return render(request, 'feeders/unset_id.html', {
             'nav': 'feeders', 'uuid': uuid.lower(), 'email': settings.WHEREPLANE_SUPPORT_EMAIL})
     f = _public_feeder(uuid)
-    ranges = queries.feeder_ranges(f)
-    rows = [{**b, 'range': r} for b, r in zip(_bands(), ranges)]
-    top = max([r['max_km'] for r in ranges if r] or [0])
     return render(request, 'feeders/feeder.html', {
-        'nav': 'feeders', 'f': f, 'bands': _bands(), 'ranges': rows, 'range_top': top or 1,
+        'nav': 'feeders', 'f': f, 'bands': _bands(), **_ranges(f, queries.window_of(request.GET.get('w'))),
         'distinct_today': max(queries.distinct_today(f), f.aircraft_now if f.online else 0),
         'uptime': duration(timezone.now() - f.connected_since) if f.online and f.connected_since else None,
         'window': queries.window_of(request.GET.get('w')), 'windows': list(queries.WINDOWS),
@@ -113,6 +123,13 @@ def api_cell(request):
 def api_feeder_series(request, uuid):
     f = _public_feeder(uuid)
     return _json(queries.feeder_series(f, queries.window_of(request.GET.get('w'))), 60)
+
+
+def api_feeder_ranges(request, uuid):
+    """The Range table as HTML, for the page's window buttons."""
+    r = render(request, 'feeders/_ranges.html', _ranges(_public_feeder(uuid), queries.window_of(request.GET.get('w'))))
+    r['Cache-Control'] = 'public, max-age=60'
+    return r
 
 
 def api_network_series(request):

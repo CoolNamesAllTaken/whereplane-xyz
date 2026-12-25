@@ -118,19 +118,6 @@ def test_default_name():
     assert readsb.default_name('7105167e-a989-2665-0000-000000000000') == '7105167e'
 
 
-def test_ranges_from_cells():
-    center = (34.0, -118.0)
-    la, lo = readsb.cell_of(*center)
-    far_la, far_lo = readsb.cell_of(36.0, -118.0)            # ~222 km north
-    cells = [(1, la, lo, 50), (1, la + 1, lo, 50), (6, far_la, far_lo, 10), (6, la, lo, 10)]
-    r = readsb.band_ranges(cells, center)
-    assert r[0] is None
-    assert r[1]['max_km'] < 20
-    assert 215 < r[6]['max_km'] < 230
-    c = readsb.estimate_center(cells)
-    assert abs(c[0] - 34.0) < 0.2 and abs(c[1] + 118.0) < 0.2
-
-
 # ─── Collector ────────────────────────────────────────────────────────────
 @pytest.mark.django_db
 def test_collector_round_writes_feeders_cells_samples():

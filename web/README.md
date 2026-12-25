@@ -39,12 +39,19 @@ So the collector (`feeders/collector.py`, `python manage.py collect`), every 10 
 3. Per connected feeder, `GET /re-api/?all&filter_uuid=<uuid>`: its aircraft. Each aircraft with
    a direct ADS-B position (`adsb_icao`, `adsb_icao_nt`, `adsb_other`; not TIS-B/ADS-R, which
    ground stations rebroadcast, nor MLAT) less than 5 s old adds a hit to its 0.1° cell in its
-   altitude band (ground, <1k, 1–3k, 3–10k, 10–20k, 20–30k, 30k+ ft, barometric).
+   altitude band (ground, <1k, 1–3k, 3–10k, 10–20k, 20–30k, 30k+ ft, barometric). Left out: aircraft with failing GPS
+   (geometric altitude 3,100 ft or more off the barometric one), and for 10 minutes one whose position jumped.
 
 Every minute: feeders' live state and coverage cells (upsert: last seen, hits). Every 5 min:
 samples for the charts and distinct aircraft per day. Hourly: pruning (cells 31 d, samples 35 d)
-and each feeder's rough location (hit-weighted middle of its low-altitude cells), used only to
-measure range per band and never shown.
+and, some feeders a minute, each feeder's rough location, used only to measure range and never shown.
+
+**Range** (`readsb.band_ranges`): typical is the median distance of the hits in the picked window, farthest their 98th
+percentile. No feeder tells us where it is, so distances start at an estimate: the middle of the cells heard in each
+band, each cell counted once, low bands weighing more, with a likely error from how well the bands agree (median 8 km).
+A distance under twice that error shows as `?`. Hits beyond radio line of sight for their altitude don't count.
+Hits per window are in `RangeHits`: a feeder's cells packed per 10 minutes, joined into hours after 2 h and days after
+8 d, kept 31 d. Days before that table existed are an estimate: each cell's total spread over the days it was heard.
 
 It is a sample: a feeder's coverage fills in over minutes, which is what the map needs. With 69
 feeders a round is 71 requests and about 0.25 s; the load on whereplane.server is in the PR.
